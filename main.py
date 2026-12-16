@@ -1,16 +1,31 @@
-#!/usr/bin/env python3
-"""Two-tier dip buyer v3 for hourly Solana bars (bars-replay/v1).
+"""Cash-first washout dip buyer for hourly Solana bars (bars-replay/v1).
 
-Cash by default. A deep tier buys 24h washouts of at least 7% at near the
-25% per-symbol cap; a shallow tier buys 6h dips of at least 2.8% (while the
-median symbol's 6h move is better than -4%) at almost the same size. Exits
-are mechanical: take-profit, a wide stop, a trailing exit once a position
-has banked half its take-profit in unrealised gains, or a time limit. A
-position that has fallen 6% below cost is topped back up toward deep size.
-A pace keeper probes the strongest symbols late in the window if fewer
-than eight trades have filled, so the minimum-trades guardrail is met
-even in a quiet market. Deterministic: no clock, no randomness, no network.
+The hello message names the universe and the caps; every batch then carries
+one hourly bar per symbol plus the account, and the reply is the orders
+decided on that bar, which fill at the next bar's open.
+
+Strategy, in prose: cash is the default. Two dip tiers can spend it, both at
+near the 25% per-symbol weight cap, with the whole equity as the invested
+budget and candidates ranked across tiers by dip depth, deepest first.
+
+- Deep tier: the four high-beta symbols (FARTCOIN, POPCAT, RAY, WIF) after a
+  24-bar fall of at least 4.8%. Exit at +5.8% take-profit, a wide -12% stop,
+  a 1.03% trailing exit armed once the peak gain reaches half the
+  take-profit, or after 20 bars held.
+- Shallow tier: any symbol after an 8-bar fall of at least 3.2%, only while
+  the median symbol's 6-bar return is above -4% (not a market in freefall).
+  Exit at +3.4%, -6.7% stop, the same trailing rule, or after 23 bars.
+
+A held symbol that is still signalling and sits at least 6% under its average
+cost is topped back up toward the cap. A symbol that just exited rests one
+bar before it can be bought again. Adds smaller than 2% of equity are
+skipped, and sell proceeds never fund a buy in the same reply, so buys are
+capped by the cash already in hand. A pace keeper guarantees the
+minimum-trades guardrail: from bar 36, if fewer than 8 fills have happened
+and nothing is held or pending, it probes the three strongest 12-bar symbols
+at 6% of equity each under the deep tier's exit rules.
 """
+
 import os
 import statistics
 import sys
@@ -18,135 +33,149 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-# tier: (lookback bars, min dip, size fraction of equity, take-profit,
-#        stop, max hold bars)
-DEEP = (24, 0.07, 0.245, 0.055, 0.065, 26)
-SHALLOW = (6, 0.028, 0.245, 0.036, 0.07, 28)
-SHALLOW_MARKET_GATE = -0.04   # median 6h return must beat this
-TRAIL = 0.008                 # give back at most 0.8% from the peak gain
-TRAIL_ARM = 0.5               # trailing starts at half the take-profit
-BUDGET = 0.97                 # max invested fraction of equity
-MIN_ADD = 0.02                # smallest order, fraction of equity
-COOLDOWN = 1                  # bars to wait after an exit before re-entry
-TOPUP_DROP = 0.06             # top up when value is this far below cost
-PACE_BAR = 30                 # pace keeper: from here, probe if fills < 8
-                              # (one probe round is 3 buys + 3 sells, and it
-                              # repeats while flat, so the guardrail holds
-                              # even in a 72-bar final with no dip entries)
+# (lookback bars, dip threshold, size, take-profit, stop, max hold bars,
+#  symbol allowlist or None, median-gate lookback or None, median floor)
+TIERS = [
+    (24, 0.048, 0.249, 0.058, 0.12, 20,
+     frozenset({"FARTCOIN", "POPCAT", "RAY", "WIF"}), None, None),
+    (8, 0.032, 0.249, 0.034, 0.067, 23, None, 6, -0.04),
+]
+TRAIL = 0.0103
+TRAIL_ARM = 0.5
+BUDGET = 1.0
+MAX_WEIGHT = 0.249
+MIN_ADD = 0.02
+COOLDOWN = 1
+TOPUP_DROP = 0.06
+PACE_BAR = 36
 PACE_SIZE = 0.06
 PACE_N = 3
-SLIPPAGE_BPS = 300
+PACE_LB = 12
+MAX_SLIPPAGE_BPS = 10000
 
-history = {}      # symbol -> [close, ...]
-meta = {}         # symbol -> dict(entry_seq, peak, tp, stop, hold)
-cooldown_until = {}
-filled = 0
+closes = {}        # symbol -> [close, ...] in bar order
+tier_of = {}       # symbol -> tier index it was bought under
+entry_seq = {}     # symbol -> seq of the batch its position first appeared
+peak_ratio = {}    # symbol -> best close/average-cost ratio seen while held
+last_exit = {}     # symbol -> seq of the batch its position disappeared
+fills_seen = 0
 
 
-def ret(symbol, look):
-    h = history.get(symbol, [])
-    if len(h) <= look or h[-1 - look] <= 0:
+def ret(symbol, lookback):
+    hist = closes.get(symbol) or []
+    if len(hist) <= lookback:
         return None
-    return h[-1] / h[-1 - look] - 1.0
+    return hist[-1] / hist[-1 - lookback] - 1.0
 
 
 def on_batch(state, batch):
-    global filled
+    global fills_seen
     seq = state.seq
     for bar in batch["bars"]:
-        history.setdefault(bar["symbol"], []).append(int(bar["c"]))
-    for fill in batch.get("fills", []):
-        if fill.get("status") == "filled":
-            filled += 1
-    if state.warming_up:
-        return []
+        closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
+    fills_seen += len(batch.get("fills") or [])
+
+    held = set(state.positions)
+    for symbol in list(entry_seq):
+        if symbol not in held:
+            last_exit[symbol] = seq
+            del entry_seq[symbol]
+            tier_of.pop(symbol, None)
+            peak_ratio.pop(symbol, None)
+    for symbol in held:
+        entry_seq.setdefault(symbol, seq)
+        tier_of.setdefault(symbol, 0)
+
     equity = state.equity
-    if equity <= 0:
-        return []
     orders = []
     exiting = set()
-    # --- exits -----------------------------------------------------------
-    for symbol, holding in list(state.positions.items()):
-        m = meta.get(symbol)
-        if m is None:
-            m = meta[symbol] = {"entry": seq, "peak": 0.0,
-                                "tp": SHALLOW[3], "stop": SHALLOW[4],
-                                "hold": SHALLOW[5]}
+
+    # Exits first: take-profit, stop, trailing, or time, per tier.
+    for symbol in sorted(held):
+        holding = state.positions[symbol]
         value = state.value(symbol, holding.qty)
-        if holding.cost <= 0:
+        if holding.cost <= 0 or value <= 0:
             continue
-        pnl = value / holding.cost - 1.0
-        m["peak"] = max(m["peak"], pnl)
-        age = seq - m["entry"]
-        if (pnl >= m["tp"] or pnl <= -m["stop"] or age >= m["hold"]
-                or (m["peak"] > TRAIL_ARM * m["tp"]
-                    and pnl < m["peak"] - TRAIL)):
+        ratio = value / holding.cost
+        peak_ratio[symbol] = max(peak_ratio.get(symbol, ratio), ratio)
+        gain = ratio - 1.0
+        peak_gain = peak_ratio[symbol] - 1.0
+        _, _, _, take_profit, stop, max_hold, _, _, _ = TIERS[tier_of[symbol]]
+        if (gain >= take_profit
+                or gain <= -stop
+                or (peak_gain >= TRAIL_ARM * take_profit
+                    and ratio <= peak_ratio[symbol] * (1.0 - TRAIL))
+                or seq - entry_seq[symbol] >= max_hold):
             orders.append({"side": "sell", "symbol": symbol,
                            "qty": holding.qty,
-                           "max_slippage_bps": SLIPPAGE_BPS})
+                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
             exiting.add(symbol)
-            cooldown_until[symbol] = seq + COOLDOWN
-            meta.pop(symbol, None)
-    invested = sum(state.value(s, h.qty)
-                   for s, h in state.positions.items() if s not in exiting)
-    room = int(BUDGET * equity) - invested
-    cash_room = state.cash
-    symbols = sorted(state.symbols)
-    shallow_rets = [r for s in symbols if (r := ret(s, SHALLOW[0])) is not None]
-    median_shallow = statistics.median(shallow_rets) if shallow_rets else 0.0
-    # --- entries / top-ups ----------------------------------------------
+
+    # Entries: collect dip candidates from both tiers, deepest first.
+    invested = sum(state.value(s, state.positions[s].qty) for s in held)
+    room = BUDGET * equity - invested
     candidates = []
-    for symbol in symbols:
-        if symbol in exiting or seq <= cooldown_until.get(symbol, -1):
-            continue
-        holding = state.positions.get(symbol)
-        if holding is not None:
-            value = state.value(symbol, holding.qty)
-            if value < holding.cost * (1.0 - TOPUP_DROP):
-                want = int(DEEP[2] * equity) - value
-                if want >= MIN_ADD * equity:
-                    candidates.append((1.0, symbol, want, DEEP))
-            continue
-        deep_ret = ret(symbol, DEEP[0])
-        shallow_ret = ret(symbol, SHALLOW[0])
-        if deep_ret is not None and deep_ret <= -DEEP[1]:
-            candidates.append((-deep_ret, symbol, int(DEEP[2] * equity), DEEP))
-        elif (shallow_ret is not None and shallow_ret <= -SHALLOW[1]
-                and median_shallow > SHALLOW_MARKET_GATE):
-            candidates.append((-shallow_ret, symbol,
-                               int(SHALLOW[2] * equity), SHALLOW))
-    candidates.sort(key=lambda c: (-c[0], c[1]))
-    buys = 0
-    for _, symbol, amount, tier in candidates:
-        amount = min(amount, room, cash_room, state.weight_room(symbol))
-        if amount < max(int(MIN_ADD * equity), 1_000_000):
+    seen = set()
+    for tier_index, (lookback, threshold, size, _tp, _stop, _hold,
+                     allowlist, med_lb, med_floor) in enumerate(TIERS):
+        if med_lb is not None:
+            medians = [r for r in (ret(s, med_lb) for s in state.symbols)
+                       if r is not None]
+            if not medians or statistics.median(medians) <= med_floor:
+                continue
+        for symbol in state.symbols:
+            if symbol in seen or symbol in exiting:
+                continue
+            if allowlist is not None and symbol not in allowlist:
+                continue
+            if seq - last_exit.get(symbol, -10 ** 9) <= COOLDOWN:
+                continue
+            signal = ret(symbol, lookback)
+            if signal is None or signal > -threshold:
+                continue
+            current = (state.value(symbol, state.positions[symbol].qty)
+                       if symbol in held else 0)
+            if symbol in held:
+                holding = state.positions[symbol]
+                if holding.cost <= 0:
+                    continue
+                # Top up only a position well under its average cost.
+                if current / holding.cost > 1.0 - TOPUP_DROP:
+                    continue
+                target = MAX_WEIGHT * equity
+            else:
+                target = size * equity
+            spend = min(target - current, MAX_WEIGHT * equity - current, room)
+            if spend < MIN_ADD * equity:
+                continue
+            candidates.append((signal, symbol, spend, tier_index))
+            seen.add(symbol)
+
+    cash_left = state.cash
+    for _signal, symbol, spend, tier_index in sorted(candidates):
+        spend = int(min(spend, room, cash_left))
+        if spend < MIN_ADD * equity:
             continue
         orders.append({"side": "buy", "symbol": symbol,
-                       "notional_quote_units": amount,
-                       "max_slippage_bps": SLIPPAGE_BPS})
-        room -= amount
-        cash_room -= amount
-        buys += 1
-        if symbol not in meta:
-            meta[symbol] = {"entry": seq + 1, "peak": 0.0, "tp": tier[3],
-                            "stop": tier[4], "hold": tier[5]}
-        elif tier is DEEP:
-            meta[symbol].update(tp=DEEP[3], stop=DEEP[4], hold=DEEP[5])
-    # --- pace keeper: guarantee the minimum-trades guardrail ------------
-    if seq >= PACE_BAR and filled + buys < 8 and not state.positions:
-        ranked = sorted(symbols,
-                        key=lambda s: (-(ret(s, 12) if ret(s, 12) is not None
-                                         else -9.0), s))
-        for symbol in ranked[:PACE_N]:
-            amount = int(PACE_SIZE * equity)
-            if amount > cash_room or amount < 1_000_000:
-                continue
-            orders.append({"side": "buy", "symbol": symbol,
-                           "notional_quote_units": amount,
-                           "max_slippage_bps": SLIPPAGE_BPS})
-            cash_room -= amount
-            meta[symbol] = {"entry": seq + 1, "peak": 0.0, "tp": SHALLOW[3],
-                            "stop": SHALLOW[4], "hold": SHALLOW[5]}
+                       "notional_quote_units": spend,
+                       "max_slippage_bps": MAX_SLIPPAGE_BPS})
+        tier_of[symbol] = tier_index
+        room -= spend
+        cash_left -= spend
+
+    # Pace keeper: guarantee the minimum-trades guardrail late in the window.
+    if seq >= PACE_BAR and fills_seen + len(orders) < 8 and not held and not orders:
+        scored = sorted((-r, s) for s in state.symbols
+                        if (r := ret(s, PACE_LB)) is not None)
+        for _neg, symbol in scored[:PACE_N]:
+            spend = int(min(PACE_SIZE * equity, cash_left))
+            if spend >= 1:
+                orders.append({"side": "buy", "symbol": symbol,
+                               "notional_quote_units": spend,
+                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                tier_of[symbol] = 0
+                cash_left -= spend
+
     return orders
 
 
