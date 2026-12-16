@@ -164,6 +164,8 @@ def on_batch(state, batch):
         cash_left -= spend
 
     # Pace keeper: guarantee the minimum-trades guardrail late in the window.
+    # It only fires when nothing is held and no order is already pending, so
+    # it never competes with a real dip entry for the same cash.
     if seq >= PACE_BAR and fills_seen + len(orders) < 8 and not held and not orders:
         scored = sorted((-r, s) for s in state.symbols
                         if (r := ret(s, PACE_LB)) is not None)
