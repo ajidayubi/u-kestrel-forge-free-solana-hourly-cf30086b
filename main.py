@@ -29,7 +29,10 @@ BUDGET = 0.97                 # max invested fraction of equity
 MIN_ADD = 0.02                # smallest order, fraction of equity
 COOLDOWN = 1                  # bars to wait after an exit before re-entry
 TOPUP_DROP = 0.06             # top up when value is this far below cost
-PACE_BAR = 30                 # pace keeper starts checking here
+PACE_BAR = 30                 # pace keeper: from here, probe if fills < 8
+                              # (one probe round is 3 buys + 3 sells, and it
+                              # repeats while flat, so the guardrail holds
+                              # even in a 72-bar final with no dip entries)
 PACE_SIZE = 0.06
 PACE_N = 3
 SLIPPAGE_BPS = 300
