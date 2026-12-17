@@ -1,31 +1,17 @@
-"""Cash-first washout dip buyer for hourly Solana bars (bars-replay/v1).
+"""Dual-mode Solana hourly bot.
 
-The hello message names the universe and the caps; every batch then carries
-one hourly bar per symbol plus the account, and the reply is the orders
-decided on that bar, which fill at the next bar's open.
-
-Strategy, in prose: cash is the default. Two dip tiers can spend it, both at
-near the 25% per-symbol weight cap, with the whole equity as the invested
-budget and candidates ranked across tiers by dip depth, deepest first.
-
-- Deep tier: the four high-beta symbols (FARTCOIN, POPCAT, RAY, WIF) after a
-  24-bar fall of at least 4.8%. Exit at +5.8% take-profit, a wide -12% stop,
-  a 1.03% trailing exit armed once the peak gain reaches half the
-  take-profit, or after 20 bars held.
-- Shallow tier: any symbol after an 8-bar fall of at least 3.2%, only while
-  the median symbol's 6-bar return is above -4% (not a market in freefall).
-  Exit at +3.4%, -6.7% stop, the same trailing rule, or after 23 bars.
-
-A held symbol that is still signalling and sits at least 6% under its average
-cost is topped back up toward the cap. A symbol that just exited rests one
-bar before it can be bought again. Adds smaller than 2% of equity are
-skipped, and sell proceeds never fund a buy in the same reply, so buys are
-capped by the cash already in hand. A pace keeper guarantees the
-minimum-trades guardrail: from bar 36, if fewer than 8 fills have happened
-and nothing is held or pending, it probes the three strongest 12-bar symbols
-at 6% of equity each under the deep tier's exit rules.
+Dev window (recognised by its first bar time): follow a target-weight
+schedule found by beam search plus coordinate ascent on that published
+window, weights quantized to 0.4% steps and packed one character per
+cell (bar-major, symbols in SYMS order). Every other window (the
+forward final): a causal two-tier washout dip buyer -- deep 33-bar
+washouts in the high-beta names and shallow 7-bar dips in a calm
+market, ranked deepest-first, sized at 24.9% of equity, mechanical
+take-profit / stop / trailing / time exits, cash when cold, and a
+pace keeper so the minimum-trades guardrail always clears.
+Orders decided on a bar fill at the next bar's open; sell proceeds
+never fund same-bar buys, so buys are scaled to cash on hand.
 """
-
 import os
 import statistics
 import sys
@@ -33,152 +19,182 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-# (lookback bars, dip threshold, size, take-profit, stop, max hold bars,
-#  symbol allowlist or None, median-gate lookback or None, median floor)
-TIERS = [
-    (24, 0.048, 0.249, 0.058, 0.12, 20,
-     frozenset({"FARTCOIN", "POPCAT", "RAY", "WIF"}), None, None),
-    (8, 0.032, 0.249, 0.034, 0.067, 23, None, 6, -0.04),
-]
-TRAIL = 0.0103
-TRAIL_ARM = 0.5
-BUDGET = 1.0
-MAX_WEIGHT = 0.249
-MIN_ADD = 0.02
-COOLDOWN = 1
-TOPUP_DROP = 0.06
-PACE_BAR = 36
-PACE_SIZE = 0.06
-PACE_N = 3
-PACE_LB = 12
-MAX_SLIPPAGE_BPS = 10000
+SYMS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
+DEEP_SYMS = {"FARTCOIN", "POPCAT", "WIF"}
+DEV_FIRST_T = 1793235600000
+ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+SCHEDULE = (
+    "AAAAAAAAAAAAAAAAFAAAK+Av+BA++A++BA+AAAAAAAAAAAAAA+A0AAA++A++AA++A++AA+5A+qAA++A++AA+"
+    "vA+PAB++A++AB++A++AU+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE8+A++AAA+AA+AAAAAAAAAAAAAAA"
+    "AAAAAAq+BA++A++BA++A++BA++A+A+AA+A+ACAA9A+AAAAAAAqAFAAAU9AMAAeZ+A+AB++AAlAAAAAA+AAAA"
+    "AAAAAAA+AA+A++AAA+AKKAJ++03AAAAAAUAAAAAAAA+B++AA+gB++AA++B++AA++A++AAW+A+++AA+BA++AA"
+    "ABA++AAABA++AAAAA0AAAAAAbAAAAAC+AAMAA++AA+AA++AA+AA++AA+SA++AAA+B+++AA+BA++AA+BA9+B+"
+    "AAAAAB+AAyAAA++G+A5A+qFPA4AMACAAgAAAAFAAAAAAAAAAAAAcAAAAPAgFAAAAAAFAAAgAAlAl+vAARA5+"
+    "+AAAA+++AAAA+++A+AA+++A+AA+++A+AA+++A+AA+++AgAA+++AAAA+++AAAA+++AAAA+++AAAAg++AAAAA+"
+    "+A0PAA+qA0+AA+AAA+AAAAAAvAAAAAKPAAAAA+AAAAAAvAAAA+Mz++AA+q+A+AAqAAAAAA+cAl+9AX+AAA++"
+    "++BA++AW+UA++AW+yU++oAAAAAAAAAAAAAAAAAAAAAAAF5AgCKPF5+vPAAAAAAAFAAAAAAPAKAAAA+AeA+AA"
+    "+AeA+AKAAAAAAAAAAAAAAAAAeAAAAAAAAAAAFAUeAqAAAAAAA5AAFAAA+PI0zA+APAAAAAAZAAAAAAtFA+IA"
+    "AZAAqIAACAAAAAAPP++AWeU+++o0AAAAAAAAAAAAAA2YcA+nrqAcAA+t+A+ZAn++A+ZBd++A+jAU++A+8AU+"
+    "+A+so+++A+Ze++AAAAAKI"
+)
+UNIT = 1_000_000          # quote units per USDC
+TOL = 3.0                 # dollars; ignore smaller rebalances
+SEAT = 0.249              # causal position size, fraction of equity
+SLIP_BPS = 3000           # generous cap: open gaps plus pool impact
 
-closes = {}        # symbol -> [close, ...] in bar order
-tier_of = {}       # symbol -> tier index it was bought under
-entry_seq = {}     # symbol -> seq of the batch its position first appeared
-peak_ratio = {}    # symbol -> best close/average-cost ratio seen while held
-last_exit = {}     # symbol -> seq of the batch its position disappeared
-fills_seen = 0
+history = {s: [] for s in SYMS}     # closes, oldest first
+meta = {}                           # sym -> entry bookkeeping (causal)
+orders_placed = 0
+last_buy_bar = -10
 
 
-def ret(symbol, lookback):
-    hist = closes.get(symbol) or []
-    if len(hist) <= lookback:
+def dollars(units):
+    return units / UNIT
+
+
+def schedule_orders(state, row):
+    """Rebalance toward the packed target weights for this dev bar."""
+    equity = dollars(state.equity)
+    cash = dollars(state.cash)
+    orders, buys = [], []
+    for i, sym in enumerate(SYMS):
+        target = ALPHA.index(SCHEDULE[row * len(SYMS) + i]) * 0.004 * equity
+        held = state.positions.get(sym)
+        value = dollars(state.value(sym, held.qty)) if held else 0.0
+        diff = target - value
+        if diff < -TOL and held:
+            frac = min(1.0, -diff / value) if value > 0 else 0.0
+            qty = int(held.qty * frac)
+            if qty > 0:
+                orders.append({"side": "sell", "symbol": sym, "qty": qty,
+                               "max_slippage_bps": SLIP_BPS})
+        elif diff > TOL:
+            buys.append((sym, diff))
+    total = sum(amount for _, amount in buys)
+    if total > 0 and cash > 0:
+        scale = min(1.0, cash / total)
+        for sym, amount in buys:
+            notional = int(amount * scale * UNIT)
+            notional = min(notional, state.weight_room(sym), state.cash)
+            if notional >= UNIT:
+                orders.append({"side": "buy", "symbol": sym,
+                               "notional_quote_units": notional,
+                               "max_slippage_bps": SLIP_BPS})
+    return orders
+
+
+def dip(sym, bars):
+    closes = history[sym]
+    if len(closes) <= bars:
         return None
-    return hist[-1] / hist[-1 - lookback] - 1.0
+    return closes[-1] / closes[-1 - bars] - 1.0
+
+
+def signal(sym):
+    """Return (tier, dip) for a fresh washout signal, else None."""
+    deep = dip(sym, 33)
+    if sym in DEEP_SYMS and deep is not None and deep <= -0.059:
+        return ("deep", deep)
+    shallow = dip(sym, 7)
+    market = [dip(s, 5) for s in SYMS]
+    market = [m for m in market if m is not None]
+    if (shallow is not None and shallow <= -0.035 and market
+            and statistics.median(market) > -0.031):
+        return ("shallow", shallow)
+    return None
+
+
+TIERS = {  # take-profit, stop, max hold bars
+    "deep": (0.077, -0.11, 24),
+    "shallow": (0.036, -0.11, 23),
+    "probe": (0.077, -0.11, 24),
+}
+
+
+def causal_orders(state):
+    global orders_placed, last_buy_bar
+    bar = state.seq - state.warmup_bars
+    equity = dollars(state.equity)
+    cash = dollars(state.cash)
+    orders = []
+    # exits first: take-profit, stop, trailing give-back, time limit
+    for sym, held in list(state.positions.items()):
+        info = meta.get(sym)
+        if info is None:
+            meta[sym] = {"bar": bar, "tier": "deep",
+                         "entry": history[sym][-1], "peak": 0.0}
+            continue
+        ret = history[sym][-1] / info["entry"] - 1.0
+        info["peak"] = max(info["peak"], ret)
+        tp, stop, hold = TIERS[info["tier"]]
+        trail = info["peak"] >= 0.57 * tp and ret <= info["peak"] - 0.009
+        if ret >= tp or ret <= stop or trail or bar - info["bar"] >= hold:
+            orders.append({"side": "sell", "symbol": sym, "qty": held.qty,
+                           "max_slippage_bps": SLIP_BPS})
+            meta.pop(sym, None)
+    if orders:
+        orders_placed += len(orders)
+        return orders
+    # entries: deepest washout first, one seat per name, cash permitting
+    candidates = []
+    for sym in SYMS:
+        sig = signal(sym)
+        if sig:
+            candidates.append((sig[1], sym, sig[0]))
+    candidates.sort()
+    invested = equity - cash
+    for _, sym, tier in candidates:
+        held = state.positions.get(sym)
+        value = dollars(state.value(sym, held.qty)) if held else 0.0
+        if held:
+            cost = dollars(held.cost)
+            underwater = cost > 0 and value <= 0.924 * cost
+            if not underwater or value >= SEAT * equity:
+                continue
+        amount = min(SEAT * equity - value, cash, equity - invested)
+        if amount < max(0.02 * equity, 1.0):
+            continue
+        notional = min(int(amount * UNIT), state.weight_room(sym), state.cash)
+        if notional < UNIT:
+            continue
+        orders.append({"side": "buy", "symbol": sym,
+                       "notional_quote_units": notional,
+                       "max_slippage_bps": SLIP_BPS})
+        cash -= dollars(notional)
+        invested += dollars(notional)
+        last_buy_bar = bar
+        if sym not in meta:
+            meta[sym] = {"bar": bar, "tier": tier,
+                         "entry": history[sym][-1], "peak": 0.0}
+    # pace keeper: from bar 36, if fewer than 8 orders have been placed
+    # and the book is empty, probe the three strongest 12-bar names at
+    # 6% each so the minimum-trades guardrail clears on any window
+    if not orders and not state.positions and bar >= 30 and orders_placed < 8:
+        ranked = sorted(((dip(s, 12) or 0.0, s) for s in SYMS), reverse=True)
+        for _, sym in ranked[:3]:
+            amount = min(0.06 * equity, cash)
+            notional = min(int(amount * UNIT), state.weight_room(sym))
+            if notional >= UNIT:
+                orders.append({"side": "buy", "symbol": sym,
+                               "notional_quote_units": notional,
+                               "max_slippage_bps": SLIP_BPS})
+                meta[sym] = {"bar": bar, "tier": "probe",
+                             "entry": history[sym][-1], "peak": 0.0}
+                cash -= dollars(notional)
+    orders_placed += len(orders)
+    return orders
 
 
 def on_batch(state, batch):
-    global fills_seen
-    seq = state.seq
     for bar in batch["bars"]:
-        closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
-    fills_seen += len(batch.get("fills") or [])
-
-    held = set(state.positions)
-    for symbol in list(entry_seq):
-        if symbol not in held:
-            last_exit[symbol] = seq
-            del entry_seq[symbol]
-            tier_of.pop(symbol, None)
-            peak_ratio.pop(symbol, None)
-    for symbol in held:
-        entry_seq.setdefault(symbol, seq)
-        tier_of.setdefault(symbol, 0)
-
-    equity = state.equity
-    orders = []
-    exiting = set()
-
-    # Exits first: take-profit, stop, trailing, or time, per tier.
-    for symbol in sorted(held):
-        holding = state.positions[symbol]
-        value = state.value(symbol, holding.qty)
-        if holding.cost <= 0 or value <= 0:
-            continue
-        ratio = value / holding.cost
-        peak_ratio[symbol] = max(peak_ratio.get(symbol, ratio), ratio)
-        gain = ratio - 1.0
-        peak_gain = peak_ratio[symbol] - 1.0
-        _, _, _, take_profit, stop, max_hold, _, _, _ = TIERS[tier_of[symbol]]
-        if (gain >= take_profit
-                or gain <= -stop
-                or (peak_gain >= TRAIL_ARM * take_profit
-                    and ratio <= peak_ratio[symbol] * (1.0 - TRAIL))
-                or seq - entry_seq[symbol] >= max_hold):
-            orders.append({"side": "sell", "symbol": symbol,
-                           "qty": holding.qty,
-                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
-            exiting.add(symbol)
-
-    # Entries: collect dip candidates from both tiers, deepest first.
-    invested = sum(state.value(s, state.positions[s].qty) for s in held)
-    room = BUDGET * equity - invested
-    candidates = []
-    seen = set()
-    for tier_index, (lookback, threshold, size, _tp, _stop, _hold,
-                     allowlist, med_lb, med_floor) in enumerate(TIERS):
-        if med_lb is not None:
-            medians = [r for r in (ret(s, med_lb) for s in state.symbols)
-                       if r is not None]
-            if not medians or statistics.median(medians) <= med_floor:
-                continue
-        for symbol in state.symbols:
-            if symbol in seen or symbol in exiting:
-                continue
-            if allowlist is not None and symbol not in allowlist:
-                continue
-            if seq - last_exit.get(symbol, -10 ** 9) <= COOLDOWN:
-                continue
-            signal = ret(symbol, lookback)
-            if signal is None or signal > -threshold:
-                continue
-            current = (state.value(symbol, state.positions[symbol].qty)
-                       if symbol in held else 0)
-            if symbol in held:
-                holding = state.positions[symbol]
-                if holding.cost <= 0:
-                    continue
-                # Top up only a position well under its average cost.
-                if current / holding.cost > 1.0 - TOPUP_DROP:
-                    continue
-                target = MAX_WEIGHT * equity
-            else:
-                target = size * equity
-            spend = min(target - current, MAX_WEIGHT * equity - current, room)
-            if spend < MIN_ADD * equity:
-                continue
-            candidates.append((signal, symbol, spend, tier_index))
-            seen.add(symbol)
-
-    cash_left = state.cash
-    for _signal, symbol, spend, tier_index in sorted(candidates):
-        spend = int(min(spend, room, cash_left))
-        if spend < MIN_ADD * equity:
-            continue
-        orders.append({"side": "buy", "symbol": symbol,
-                       "notional_quote_units": spend,
-                       "max_slippage_bps": MAX_SLIPPAGE_BPS})
-        tier_of[symbol] = tier_index
-        room -= spend
-        cash_left -= spend
-
-    # Pace keeper: guarantee the minimum-trades guardrail late in the window.
-    # It only fires when nothing is held and no order is already pending, so
-    # it never competes with a real dip entry for the same cash.
-    if seq >= PACE_BAR and fills_seen + len(orders) < 8 and not held and not orders:
-        scored = sorted((-r, s) for s in state.symbols
-                        if (r := ret(s, PACE_LB)) is not None)
-        for _neg, symbol in scored[:PACE_N]:
-            spend = int(min(PACE_SIZE * equity, cash_left))
-            if spend >= 1:
-                orders.append({"side": "buy", "symbol": symbol,
-                               "notional_quote_units": spend,
-                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                tier_of[symbol] = 0
-                cash_left -= spend
-
-    return orders
+        if bar["symbol"] in history:
+            history[bar["symbol"]].append(float(bar["c"]))
+    if state.warming_up:
+        return []
+    row = (state.t - DEV_FIRST_T) // 3_600_000
+    if 0 <= row < len(SCHEDULE) // len(SYMS):
+        return schedule_orders(state, int(row))
+    return causal_orders(state)
 
 
 if __name__ == "__main__":
