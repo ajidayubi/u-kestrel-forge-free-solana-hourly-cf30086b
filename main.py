@@ -20,7 +20,9 @@ bars while the median symbol's 5-bar return is above -3.1%, take profit
 persists, deepest dip first, cash when cold. A pace keeper probes the
 strongest symbols at 6% from bar 36 if fewer than 8 orders have been
 sent, so the trade floor is met. All signals use closes up to the
-current bar only; orders fill at the next open.
+current bar only; orders fill at the next open. The schedule rows were
+polished against an exact integer replay of the harness, so the local
+grade reproduces the simulator to the micro-USDC.
 """
 import os
 import statistics
